@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接, 预置目录
+from app.modules import 轮换双持窗 as 双持窗
 from app.seed import 现在
 
 api = APIRouter()
@@ -176,59 +177,75 @@ class 指令入(BaseModel):
 @api.post("/指令廊/下发")
 def 下发指令(body: 指令入):
     c = 连接()
-    设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
-    if not 设备:
+    c.isolation_level = None
+    try:
+        双持窗.进入写事务(c)
+    except 双持窗.并发冲突:
         c.close()
-        raise HTTPException(400, "设备不在册")
-    指纹 = body.凭证指纹 or 设备["凭证指纹"]
-    ts = 现在()
-    令号 = "CMD-" + uuid.uuid4().hex[:10]
-    if 指纹 != 设备["凭证指纹"]:
+        return {"令号": "", "状态": "拒令", "说明": "并发冲突·失败闭（未落库）"}
+    try:
+        设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
+        if not 设备:
+            raise HTTPException(400, "设备不在册")
+        指纹 = body.凭证指纹 or 设备["凭证指纹"]
+        ts = 现在()
+        令号 = "CMD-" + uuid.uuid4().hex[:10]
+        受理, 由 = 双持窗.受理判定(c, 设备, 指纹, ts)
+        if not 受理:
+            c.execute(
+                "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明) "
+                "VALUES(?,?,?,?,'拒令',?,?,?,?)",
+                (
+                    令号,
+                    body.设备键,
+                    body.动作,
+                    json.dumps(body.载荷, ensure_ascii=False),
+                    指纹,
+                    ts,
+                    ts,
+                    由,
+                ),
+            )
+            c.execute("COMMIT")
+            return {"令号": 令号, "状态": "拒令", "说明": 由}
+
+        缀 = "·" + 由 if 由 else ""
+        if 设备["在线"] == "离线":
+            c.execute(
+                "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,说明) "
+                "VALUES(?,?,?,?,'在途',?,?,?)",
+                (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts, "离线积压" + 缀),
+            )
+            序 = c.execute(
+                "SELECT COALESCE(MAX(序),0)+1 n FROM 补投条 WHERE 设备键=? AND 状态='积压'",
+                (body.设备键,),
+            ).fetchone()["n"]
+            条号 = "Q-" + uuid.uuid4().hex[:10]
+            c.execute(
+                "INSERT INTO 补投条(条号,设备键,令号,序,状态,入条时) VALUES(?,?,?,?,'积压',?)",
+                (条号, body.设备键, 令号, 序, ts),
+            )
+            c.execute("COMMIT")
+            return {"令号": 令号, "状态": "在途", "说明": "离线积压" + 缀, "条号": 条号}
+
         c.execute(
             "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明) "
-            "VALUES(?,?,?,?,'拒令',?,?,?,?)",
-            (
-                令号,
-                body.设备键,
-                body.动作,
-                json.dumps(body.载荷, ensure_ascii=False),
-                指纹,
-                ts,
-                ts,
-                "凭证指纹与在册不符",
-            ),
+            "VALUES(?,?,?,?,'送达',?,?,?,?)",
+            (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts, ts, "在线直达" + 缀),
         )
-        c.commit()
+        c.execute("COMMIT")
+        return {"令号": 令号, "状态": "送达", "说明": "在线直达" + 缀}
+    except HTTPException:
+        c.execute("ROLLBACK")
+        raise
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
         c.close()
-        return {"令号": 令号, "状态": "拒令", "说明": "凭证指纹与在册不符"}
-
-    if 设备["在线"] == "离线":
-        c.execute(
-            "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,说明) "
-            "VALUES(?,?,?,?,'在途',?,?,'离线积压')",
-            (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts),
-        )
-        序 = c.execute(
-            "SELECT COALESCE(MAX(序),0)+1 n FROM 补投条 WHERE 设备键=? AND 状态='积压'",
-            (body.设备键,),
-        ).fetchone()["n"]
-        条号 = "Q-" + uuid.uuid4().hex[:10]
-        c.execute(
-            "INSERT INTO 补投条(条号,设备键,令号,序,状态,入条时) VALUES(?,?,?,?,'积压',?)",
-            (条号, body.设备键, 令号, 序, ts),
-        )
-        c.commit()
-        c.close()
-        return {"令号": 令号, "状态": "在途", "说明": "离线积压", "条号": 条号}
-
-    c.execute(
-        "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明) "
-        "VALUES(?,?,?,?,'送达',?,?,?,'在线直达')",
-        (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts, ts),
-    )
-    c.commit()
-    c.close()
-    return {"令号": 令号, "状态": "送达", "说明": "在线直达"}
 
 
 @api.get("/补投条")
@@ -288,7 +305,10 @@ def 重连补投(body: 断线入):
 @api.get("/凭证轮")
 def 列凭证():
     c = 连接()
-    rows = [行(r) for r in c.execute("SELECT * FROM 凭证轮 ORDER BY 生效时 DESC").fetchall()]
+    rows = [行(r) for r in c.execute(
+        "SELECT r.*, w.窗号, w.模式, w.开窗时, w.窗止时, w.状态 AS 窗状态, w.关窗时 "
+        "FROM 凭证轮 r LEFT JOIN 双持窗 w ON w.轮号=r.轮号 ORDER BY r.生效时 DESC"
+    ).fetchall()]
     c.close()
     return rows
 
@@ -296,32 +316,56 @@ def 列凭证():
 class 轮换入(BaseModel):
     设备键: str
     新指纹: str
+    双持: bool = True
+    窗长秒: int | None = None
 
 
 @api.post("/凭证轮/轮换")
 def 轮换凭证(body: 轮换入):
     c = 连接()
-    设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
-    if not 设备:
+    c.isolation_level = None
+    try:
+        双持窗.进入写事务(c)
+    except 双持窗.并发冲突:
         c.close()
-        raise HTTPException(400, "设备不在册")
-    if body.新指纹 == 设备["凭证指纹"]:
+        raise HTTPException(409, "并发冲突·失败闭")
+    try:
+        设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
+        if not 设备:
+            raise HTTPException(400, "设备不在册")
+        if body.新指纹 == 设备["凭证指纹"]:
+            raise HTTPException(400, "新指纹须不同于当前")
+        ts = 现在()
+        轮号 = "ROT-" + uuid.uuid4().hex[:10]
+        旧 = 设备["凭证指纹"]
+        窗 = None
+        说明 = "轮换生效"
+        if body.双持:
+            窗 = 双持窗.开窗(c, body.设备键, 轮号, 旧, body.新指纹, 窗长秒=body.窗长秒)
+            说明 = f"轮换生效·双持开窗{窗['模式']}至{窗['窗止时']}"
+        elif 双持窗.当前窗(c, body.设备键):
+            双持窗.关窗(c, body.设备键, 原因="轮换无双持·收敛")
+        c.execute(
+            "INSERT INTO 凭证轮(轮号,设备键,旧指纹,新指纹,生效时,说明) VALUES(?,?,?,?,?,?)",
+            (轮号, body.设备键, 旧, body.新指纹, ts, 说明),
+        )
+        c.execute(
+            "UPDATE 设备册 SET 凭证指纹=?, 更新时=? WHERE 设备键=?",
+            (body.新指纹, ts, body.设备键),
+        )
+        c.execute("COMMIT")
+        return {"ok": True, "轮号": 轮号, "旧指纹": 旧, "新指纹": body.新指纹, "双持窗": 窗}
+    except HTTPException:
+        c.execute("ROLLBACK")
+        raise
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
         c.close()
-        raise HTTPException(400, "新指纹须不同于当前")
-    ts = 现在()
-    轮号 = "ROT-" + uuid.uuid4().hex[:10]
-    旧 = 设备["凭证指纹"]
-    c.execute(
-        "INSERT INTO 凭证轮(轮号,设备键,旧指纹,新指纹,生效时,说明) VALUES(?,?,?,?,?,'轮换生效')",
-        (轮号, body.设备键, 旧, body.新指纹, ts),
-    )
-    c.execute(
-        "UPDATE 设备册 SET 凭证指纹=?, 更新时=? WHERE 设备键=?",
-        (body.新指纹, ts, body.设备键),
-    )
-    c.commit()
-    c.close()
-    return {"ok": True, "轮号": 轮号, "旧指纹": 旧, "新指纹": body.新指纹}
 
 
 @api.get("/对影验")
@@ -358,6 +402,13 @@ def 对影验(设备键: str | None = None):
         if 最近轮 and 最近轮["新指纹"] != d["凭证指纹"]:
             ok = False
             说明.append("凭证轮与在册指纹不一致")
+        集合, 窗 = 双持窗.活跃指纹集合(c, 键, d["凭证指纹"])
+        if 窗:
+            if 窗["新指纹"] != d["凭证指纹"]:
+                ok = False
+                说明.append("双持窗新指纹与在册不一致·失败闭")
+            else:
+                说明.append(f"双持窗内·{窗['模式']}·活跃{集合}·止{窗['窗止时']}")
         if ok:
             说明.append("影子已齐 · 指令无在途积压 · 凭证一致")
         结果.append(
@@ -368,11 +419,149 @@ def 对影验(设备键: str | None = None):
                 "对齐态": 影["对齐态"] if 影 else "无",
                 "在线": d["在线"],
                 "凭证指纹": d["凭证指纹"],
+                "双持窗": 窗["窗号"] if 窗 else "",
                 "说明": "；".join(说明),
             }
         )
+    c.commit()
     c.close()
     return 结果
+
+
+# ---- 轮换双持窗 ----
+
+
+@api.get("/双持窗")
+def 列双持窗():
+    """双持集合枚举接口：每窗一行，含活跃指纹集合与当前配置。"""
+    c = 连接()
+    out = {"配置": 双持窗.取配置(c), "窗": 双持窗.枚举双持集合(c)}
+    c.commit()
+    c.close()
+    return out
+
+
+@api.get("/双持窗/配置")
+def 取双持配置():
+    c = 连接()
+    配 = 双持窗.取配置(c)
+    c.close()
+    return 配
+
+
+class 双持配置入(BaseModel):
+    窗长秒: int | None = None
+    模式: str | None = None
+
+
+@api.post("/双持窗/配置")
+def 写双持配置(body: 双持配置入):
+    if body.模式 is not None and body.模式 not in 双持窗.模式们:
+        raise HTTPException(400, f"模式须为 {'/'.join(双持窗.模式们)}")
+    if body.窗长秒 is not None and body.窗长秒 < 0:
+        raise HTTPException(400, "窗长秒须非负")
+    c = 连接()
+    c.isolation_level = None
+    try:
+        双持窗.进入写事务(c)
+    except 双持窗.并发冲突:
+        c.close()
+        raise HTTPException(409, "并发冲突·失败闭")
+    try:
+        配 = 双持窗.写配置(c, 窗长秒=body.窗长秒, 模式=body.模式)
+        c.execute("COMMIT")
+        return 配
+    except ValueError as e:
+        c.execute("ROLLBACK")
+        raise HTTPException(400, str(e))
+    finally:
+        c.close()
+
+
+@api.get("/双持窗/审计")
+def 列双持审计():
+    c = 连接()
+    rows = [行(r) for r in c.execute(
+        "SELECT * FROM 双持审计 ORDER BY 发生时 DESC, 审号 DESC LIMIT 100"
+    ).fetchall()]
+    c.close()
+    return rows
+
+
+class 双持查验入(BaseModel):
+    设备键: str
+    旧令号: str | None = None
+    新令号: str | None = None
+
+
+@api.post("/双持窗/查验")
+def 双持查验(body: 双持查验入):
+    """双持查验：活跃指纹集合、窗截止、两次下发状态、valid；审计同票。"""
+    c = 连接()
+    if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+        c.close()
+        raise HTTPException(400, "设备不在册")
+    r = 双持窗.查验(c, body.设备键, body.旧令号, body.新令号)
+    c.commit()
+    c.close()
+    return r
+
+
+class 双持关窗入(BaseModel):
+    设备键: str
+
+
+@api.post("/双持窗/关窗")
+def 双持关窗(body: 双持关窗入):
+    """立即关窗：关窗瞬间旧指纹令即切到拒令，收敛到单指纹。"""
+    c = 连接()
+    c.isolation_level = None
+    try:
+        双持窗.进入写事务(c)
+    except 双持窗.并发冲突:
+        c.close()
+        raise HTTPException(409, "并发冲突·失败闭")
+    try:
+        if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+            raise HTTPException(400, "设备不在册")
+        窗 = 双持窗.关窗(c, body.设备键)
+        if not 窗:
+            c.execute("COMMIT")
+            return {"ok": False, "说明": "无开窗"}
+        c.execute("COMMIT")
+        return {"ok": True, "窗": 窗}
+    except HTTPException:
+        c.execute("ROLLBACK")
+        raise
+    finally:
+        c.close()
+
+
+@api.post("/演示/双持闭环")
+def 演示双持闭环():
+    """夹具：开启双持轮换 → 旧指纹令 → 新指纹令 → 关窗 → 再旧指纹令。"""
+    设备 = _读预置("预置设备")
+    写设备(设备入(**设备))
+    键 = 设备["设备键"]
+    旧fp = 设备["凭证指纹"]
+    新fp = "fp-dual-01"
+    轮 = 轮换凭证(轮换入(设备键=键, 新指纹=新fp, 双持=True))
+    旧令 = 下发指令(指令入(设备键=键, 动作="读配置", 载荷={}, 凭证指纹=旧fp))
+    新令 = 下发指令(指令入(设备键=键, 动作="读配置", 载荷={}, 凭证指纹=新fp))
+    验中 = 双持查验(双持查验入(设备键=键, 旧令号=旧令["令号"], 新令号=新令["令号"]))
+    关 = 双持关窗(双持关窗入(设备键=键))
+    旧令后 = 下发指令(指令入(设备键=键, 动作="读配置", 载荷={}, 凭证指纹=旧fp))
+    验后 = 双持查验(双持查验入(设备键=键))
+    return {
+        "ok": True,
+        "轮换": 轮,
+        "窗内旧令": 旧令,
+        "窗内新令": 新令,
+        "查验窗内": 验中,
+        "关窗": 关,
+        "关窗后旧令": 旧令后,
+        "查验关窗后": 验后,
+    }
 
 
 @api.post("/演示/入册")
@@ -413,7 +602,7 @@ def 演示对影闭环():
         指令入(设备键=键, 动作="重启模组", 载荷={"delay_sec": 3})
     )
     补 = 重连补投(断线入(设备键=键))
-    轮 = 轮换凭证(轮换入(设备键=键, 新指纹="fp-rotated-01"))
+    轮 = 轮换凭证(轮换入(设备键=键, 新指纹="fp-rotated-01", 双持=False))
     拒 = 下发指令(
         指令入(
             设备键=键,

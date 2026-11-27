@@ -10,7 +10,7 @@ export default function 对影验() {
   return (
     <div>
       <h2 className="题">对影验</h2>
-      <p className="述">影子已齐、无在途/积压、凭证与最近轮一致 → 通过。</p>
+      <p className="述">影子已齐、无在途/积压、凭证与最近轮一致 → 通过；双持窗内通过并注明活跃集合。</p>
       <div className="行">
         <button className="主钮" onClick={刷}>
           重验

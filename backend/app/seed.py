@@ -71,6 +71,30 @@ CREATE TABLE IF NOT EXISTS 凭证轮 (
   生效时 TEXT NOT NULL,
   说明 TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS 双持窗 (
+  窗号 TEXT PRIMARY KEY,
+  设备键 TEXT NOT NULL,
+  轮号 TEXT NOT NULL,
+  旧指纹 TEXT NOT NULL,
+  新指纹 TEXT NOT NULL,
+  模式 TEXT NOT NULL DEFAULT '真双持',
+  开窗时 TEXT NOT NULL,
+  窗止时 TEXT NOT NULL,
+  状态 TEXT NOT NULL DEFAULT '开窗中',
+  关窗时 TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS 双持配置 (
+  键 TEXT PRIMARY KEY,
+  值 TEXT NOT NULL,
+  更新时 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS 双持审计 (
+  审号 TEXT PRIMARY KEY,
+  动作 TEXT NOT NULL,
+  设备键 TEXT NOT NULL DEFAULT '',
+  详情 TEXT NOT NULL DEFAULT '',
+  发生时 TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS 空桩 (
   名 TEXT PRIMARY KEY,
   状态 TEXT NOT NULL DEFAULT '空桩'
@@ -83,9 +107,23 @@ def 现在() -> str:
 
 
 def 初始化库() -> None:
+    from app.modules.轮换双持窗 import 默认窗长秒, 模式真双持
+
     c = 连接()
     c.executescript(建表)
     c.execute("DELETE FROM 空桩")
-    c.executemany("INSERT INTO 空桩(名, 状态) VALUES (?, ?)", [(s, "空桩") for s in STUBS])
+    c.executemany(
+        "INSERT INTO 空桩(名, 状态) VALUES (?, ?)",
+        [(s, "已实" if s == "轮换双持窗" else "空桩") for s in STUBS],
+    )
+    ts = 现在()
+    c.execute(
+        "INSERT OR IGNORE INTO 双持配置(键,值,更新时) VALUES('窗长秒',?,?)",
+        (str(默认窗长秒), ts),
+    )
+    c.execute(
+        "INSERT OR IGNORE INTO 双持配置(键,值,更新时) VALUES('模式',?,?)",
+        (模式真双持, ts),
+    )
     c.commit()
     c.close()

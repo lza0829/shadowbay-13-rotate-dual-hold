@@ -11,7 +11,7 @@ export default function 指令廊() {
   return (
     <div>
       <h2 className="题">指令廊</h2>
-      <p className="述">在线直达为送达；离线入在途并进补投条；指纹不符即拒令。</p>
+      <p className="述">在线直达为送达；离线入在途并进补投条；指纹不在活跃集合即拒令（真双持窗内新旧两枚均受理）。</p>
       <div className="行">
         <button
           className="主钮"
